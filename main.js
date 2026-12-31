@@ -381,6 +381,21 @@ class RememberCursorPosition extends obsidian.Plugin {
         };
     }
 
+    findExistingMarkdownLeaf(filePath) {
+        const matches = [];
+        this.app.workspace.iterateAllLeaves((leaf) => {
+            const viewState = leaf && leaf.getViewState ? leaf.getViewState() : null;
+            if (viewState && viewState.type === 'markdown' && this.getLeafFile(leaf) === filePath) {
+                matches.push(leaf);
+            }
+        });
+        if (!matches.length) return null;
+        const recentLeaf = this.app.workspace.getMostRecentLeaf();
+        if (recentLeaf && matches.includes(recentLeaf)) return recentLeaf;
+        if (this.lastActiveLeaf && matches.includes(this.lastActiveLeaf)) return this.lastActiveLeaf;
+        return matches[0];
+    }
+
     navigateToEntry(entry) {
         if (!entry || !entry.file || !this.isValidFilePath(entry.file)) {
             this.isNavigating = false;
@@ -397,6 +412,28 @@ class RememberCursorPosition extends obsidian.Plugin {
             return;
         }
 
+        const existingLeaf = this.findExistingMarkdownLeaf(entry.file);
+        if (existingLeaf) {
+            this.pendingNavigationTarget = entry;
+            this.app.workspace.setActiveLeaf(existingLeaf, { focus: true });
+            this.lastActiveLeaf = existingLeaf;
+            this.lastActiveLeafFile = entry.file;
+            this.lastLoadedFileName = entry.file;
+            this.setEphemeralState(entry);
+            this.lastEphemeralState = { scroll: entry.scroll, cursor: entry.cursor };
+            this.updateLastPosition(entry.file, entry);
+            this.pendingNavigationTarget = null;
+            window.setTimeout(() => {
+                const current = this.app.workspace.getActiveFile();
+                if (current && current.path === entry.file) {
+                    this.setEphemeralState(entry);
+                    this.lastEphemeralState = { scroll: entry.scroll, cursor: entry.cursor };
+                }
+            }, 50);
+            window.setTimeout(() => { this.isNavigating = false; }, 500);
+            return;
+        }
+
         const targetFile = this.app.vault.getAbstractFileByPath(entry.file);
         if (!targetFile) {
             this.isNavigating = false;
@@ -405,22 +442,17 @@ class RememberCursorPosition extends obsidian.Plugin {
 
         this.pendingNavigationTarget = entry;
 
-        // Use the most recent leaf directly instead of getLeaf() to avoid
-        // interference from open-tab-settings' monkey-patching of getLeaf().
+        // Use the most recent unpinned leaf directly instead of getLeaf() to avoid
+        // interference from open-tab-settings' monkey-patching of getLeaf() and avoid
+        // overwriting pinned tabs.
         const leaf = this.app.workspace.getMostRecentLeaf();
-        if (leaf) {
-            leaf.openFile(targetFile).catch((e) => {
-                console.error('Remember Cursor Position: failed to open target file', e);
-                this.pendingNavigationTarget = null;
-                this.isNavigating = false;
-            });
-        } else {
-            this.app.workspace.getLeaf(false).openFile(targetFile).catch((e) => {
-                console.error('Remember Cursor Position: failed to open target file', e);
-                this.pendingNavigationTarget = null;
-                this.isNavigating = false;
-            });
-        }
+        const isPinned = Boolean(leaf && leaf.getViewState && leaf.getViewState().pinned);
+        const targetLeaf = leaf && !isPinned ? leaf : this.app.workspace.getLeaf('tab');
+        targetLeaf.openFile(targetFile).catch((e) => {
+            console.error('Remember Cursor Position: failed to open target file', e);
+            this.pendingNavigationTarget = null;
+            this.isNavigating = false;
+        });
 
         window.setTimeout(() => {
             if (this.isNavigating && this.pendingNavigationTarget === entry) {
@@ -596,9 +628,18 @@ class RememberCursorPosition extends obsidian.Plugin {
                         this.pushToHistory(this.lastLoadedFileName, this.lastEphemeralState);
                     }
                     this.lastLoadedFileName = fileName;
-                    // Re-read current state so the 100ms timer picks up changes from here
-                    const currentState = this.getEphemeralState();
-                    this.lastEphemeralState = currentState || {};
+                    if (this.pendingNavigationTarget && this.pendingNavigationTarget.file === fileName) {
+                        const targetState = this.pendingNavigationTarget;
+                        this.pendingNavigationTarget = null;
+                        this.setEphemeralState(targetState);
+                        this.lastEphemeralState = { scroll: targetState.scroll, cursor: targetState.cursor };
+                        this.updateLastPosition(fileName, targetState);
+                        window.setTimeout(() => { this.isNavigating = false; }, 500);
+                    } else {
+                        // Re-read current state so the 100ms timer picks up changes from here
+                        const currentState = this.getEphemeralState();
+                        this.lastEphemeralState = currentState || {};
+                    }
                 }
                 return;
             }
