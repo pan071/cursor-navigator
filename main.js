@@ -39,6 +39,8 @@ const DEFAULT_SETTINGS = {
     maxHistorySize: 50,
     minLineChangeForHistory: 3,
     minScrollChangeForHistory: 80,
+    enableMouseSideButtons: true,
+    swapMouseSideButtons: false,
 };
 
 const I18N = {
@@ -48,6 +50,11 @@ const I18N = {
         navDesc: '记录光标移动历史，实现类似 VS Code / 浏览器的「前进 / 后退」导航。',
         navKbBack: '默认快捷键：Alt + ←（左方向键）→ 回到上一个光标位置',
         navKbForward: '默认快捷键：Alt + →（右方向键）→ 前进到下一个光标位置',
+        navMouseSide: '鼠标侧键：默认开启，后退侧键 → 回到上一个光标位置，前进侧键 → 前进到下一个光标位置',
+        enableMouseSideButtons: '启用鼠标侧键导航',
+        enableMouseSideButtonsDesc: '直接使用鼠标侧键触发光标历史的后退 / 前进，并拦截默认页面跳转避免冲突。',
+        swapMouseSideButtons: '反转鼠标侧键方向',
+        swapMouseSideButtonsDesc: '如果鼠标的两个侧键前进/后退方向相反，可开启此项对调。',
         maxHistory: '最大历史条数',
         maxHistoryDesc: '全局最多保存多少个历史位置。超过后会删除最旧的记录。',
         minLineChange: '触发记录的最小行数变化',
@@ -70,6 +77,11 @@ const I18N = {
         navDesc: 'Tracks cursor movement history, enabling forward/back navigation like VS Code or a browser.',
         navKbBack: 'Default hotkey: Alt + ← (Left Arrow) → Go back to previous cursor position',
         navKbForward: 'Default hotkey: Alt + → (Right Arrow) → Go forward to next cursor position',
+        navMouseSide: 'Mouse side buttons: Enabled by default (Back → previous cursor position, Forward → next cursor position)',
+        enableMouseSideButtons: 'Enable mouse side button navigation',
+        enableMouseSideButtonsDesc: 'Use mouse side buttons (Back/Forward) to navigate cursor history and suppress default page-level navigation.',
+        swapMouseSideButtons: 'Swap mouse side buttons',
+        swapMouseSideButtonsDesc: 'Swap the Back and Forward actions assigned to the mouse side buttons.',
         maxHistory: 'Max history entries',
         maxHistoryDesc: 'Maximum number of global navigation positions to keep. Oldest entries are discarded when exceeded.',
         minLineChange: 'Min line change to record history',
@@ -98,6 +110,7 @@ class RememberCursorPosition extends obsidian.Plugin {
         this.locale = 'en';
         this.lastActiveLeaf = null;
         this.lastActiveLeafFile = null;
+        this.mouseSideButtonCleanups = new Map();
     }
 
     /**
@@ -162,6 +175,20 @@ class RememberCursorPosition extends obsidian.Plugin {
             this.registerEvent(this.app.vault.on('rename', (file, oldPath) => this.renameFile(file, oldPath)));
             this.registerEvent(this.app.vault.on('delete', (file) => this.deleteFile(file)));
 
+            this.attachMouseSideButtonListeners(window);
+            this.app.workspace.iterateAllLeaves((leaf) => {
+                const leafWin = leaf && leaf.containerEl && leaf.containerEl.win;
+                if (leafWin && leafWin !== window) {
+                    this.attachMouseSideButtonListeners(leafWin);
+                }
+            });
+            this.registerEvent(this.app.workspace.on('window-open', (_workspaceWindow, win) => {
+                if (win) this.attachMouseSideButtonListeners(win);
+            }));
+            this.registerEvent(this.app.workspace.on('window-close', (_workspaceWindow, win) => {
+                if (win) this.detachMouseSideButtonListeners(win);
+            }));
+
             this.registerInterval(window.setInterval(() => this.checkEphemeralStateChanged(), 100));
             this.registerInterval(window.setInterval(() => this.writeDb(this.db), this.settings.saveTimer));
 
@@ -178,8 +205,72 @@ class RememberCursorPosition extends obsidian.Plugin {
 
     onunload() {
         return __awaiter(this, void 0, void 0, function* () {
+            this.detachAllMouseSideButtonListeners();
             yield this.writeDb(this.db);
         });
+    }
+
+    attachMouseSideButtonListeners(win) {
+        if (!win || this.mouseSideButtonCleanups.has(win)) return;
+
+        const onMouseDown = (event) => this.handleMouseSideButtonEvent(event, false);
+        const onMouseUp = (event) => this.handleMouseSideButtonEvent(event, true);
+        const onAuxClick = (event) => this.handleMouseSideButtonEvent(event, false);
+
+        win.addEventListener('mousedown', onMouseDown, true);
+        win.addEventListener('mouseup', onMouseUp, true);
+        win.addEventListener('auxclick', onAuxClick, true);
+
+        this.mouseSideButtonCleanups.set(win, () => {
+            win.removeEventListener('mousedown', onMouseDown, true);
+            win.removeEventListener('mouseup', onMouseUp, true);
+            win.removeEventListener('auxclick', onAuxClick, true);
+        });
+    }
+
+    detachMouseSideButtonListeners(win) {
+        const cleanup = this.mouseSideButtonCleanups.get(win);
+        if (cleanup) {
+            try { cleanup(); } catch (e) { }
+            this.mouseSideButtonCleanups.delete(win);
+        }
+    }
+
+    detachAllMouseSideButtonListeners() {
+        for (const cleanup of this.mouseSideButtonCleanups.values()) {
+            try { cleanup(); } catch (e) { }
+        }
+        this.mouseSideButtonCleanups.clear();
+    }
+
+    isEventInModalOrOverlay(event) {
+        const target = event && event.target;
+        if (!target || typeof target.closest !== 'function') return false;
+        return Boolean(target.closest('.modal-container, .menu, .suggestion-container'));
+    }
+
+    handleMouseSideButtonEvent(event, shouldNavigate) {
+        if (!this.settings || !this.settings.enableMouseSideButtons) return;
+        if (!event || (event.button !== 3 && event.button !== 4)) return;
+        if (this.isEventInModalOrOverlay(event)) return;
+
+        event.preventDefault();
+        event.stopPropagation();
+        if (typeof event.stopImmediatePropagation === 'function') {
+            event.stopImmediatePropagation();
+        }
+
+        if (!shouldNavigate) return;
+
+        const isBackButton = this.settings.swapMouseSideButtons
+            ? event.button === 4
+            : event.button === 3;
+
+        if (isBackButton) {
+            this.navigateBack();
+        } else {
+            this.navigateForward();
+        }
     }
 
     detectLocale() {
@@ -776,6 +867,27 @@ class SettingTab extends obsidian.PluginSettingTab {
         desc.createEl('p', { text: plugin.t('navDesc') });
         desc.createEl('p', { text: plugin.t('navKbBack') });
         desc.createEl('p', { text: plugin.t('navKbForward') });
+        desc.createEl('p', { text: plugin.t('navMouseSide') });
+
+        new obsidian.Setting(containerEl)
+            .setName(plugin.t('enableMouseSideButtons'))
+            .setDesc(plugin.t('enableMouseSideButtonsDesc'))
+            .addToggle((toggle) => toggle
+            .setValue(plugin.settings.enableMouseSideButtons)
+            .onChange((value) => __awaiter(this, void 0, void 0, function* () {
+            plugin.settings.enableMouseSideButtons = value;
+            yield plugin.saveSettings();
+        })));
+
+        new obsidian.Setting(containerEl)
+            .setName(plugin.t('swapMouseSideButtons'))
+            .setDesc(plugin.t('swapMouseSideButtonsDesc'))
+            .addToggle((toggle) => toggle
+            .setValue(plugin.settings.swapMouseSideButtons)
+            .onChange((value) => __awaiter(this, void 0, void 0, function* () {
+            plugin.settings.swapMouseSideButtons = value;
+            yield plugin.saveSettings();
+        })));
 
         new obsidian.Setting(containerEl)
             .setName(plugin.t('maxHistory'))
